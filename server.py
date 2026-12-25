@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import edge_tts
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -34,8 +35,8 @@ MAX_TEXT_LENGTH = 5000
 
 app = FastAPI(
     title="Sella Voice AI",
-    description="Tamil, English & Mixed Bilingual Text-to-Speech API with MP3 download support",
-    version="1.2.0",
+    description="Tamil, English & Mixed Bilingual Text-to-Speech API with Custom Clone Support",
+    version="1.3.0",
 )
 
 app.add_middleware(
@@ -45,6 +46,54 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Custom Cloned Voice: "Anand" (real voice cloning via ElevenLabs Multilingual v2 OR IndicF5 GPU API)
+CUSTOM_CLONE_VOICE_ID = "custom-anand"
+
+
+def get_anand_backend_status() -> Dict[str, Any]:
+    """Detect whether a real cloning backend is configured for Anand."""
+    has_elevenlabs = bool(
+        os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        and os.environ.get("ANAND_VOICE_ID", "").strip()
+    )
+    has_indicf5 = bool(os.environ.get("ANAND_INDICF5_URL", "").strip())
+    if has_elevenlabs:
+        return {
+            "ready": True,
+            "mode": "elevenlabs",
+            "label": "ElevenLabs Clone Live",
+        }
+    if has_indicf5:
+        return {
+            "ready": True,
+            "mode": "indicf5",
+            "label": "IndicF5 GPU Clone Live",
+        }
+    return {
+        "ready": False,
+        "mode": "setup_required",
+        "label": "Setup Needed",
+    }
+
+
+def build_anand_voice_entry() -> Dict[str, Any]:
+    status = get_anand_backend_status()
+    return {
+        "id": CUSTOM_CLONE_VOICE_ID,
+        "name": "Anand",
+        "language": "mix",
+        "locale": "ta-en-IN",
+        "region": "Custom Clone",
+        "gender": "Male",
+        "bold": True,
+        "cloned": True,
+        "clone_ready": status["ready"],
+        "clone_mode": status["mode"],
+        "style": status["label"] if status["ready"] else "Exact Clone • TA+EN (Setup Required)",
+        "sample": "நண்பர்களே அனைவருக்கும் மாலை வணக்கம்! Welcome to Sella Voice AI.",
+    }
+
 
 # Bold Bilingual Studio Profiles — seamlessly pair deep Tamil & bold English male voices
 BILINGUAL_VOICES: List[Dict[str, Any]] = [
@@ -522,17 +571,18 @@ def split_bilingual_segments(text: str) -> List[Tuple[str, str]]:
     return cleaned or [(detect_language(text) if detect_language(text) != "mix" else "ta", text)]
 
 
-def sanitize_filename(name: Optional[str], lang: str) -> str:
-    """Produce a safe, readable download filename ending with .mp3."""
+def sanitize_filename(name: Optional[str], lang: str, ext: str = "mp3") -> str:
+    """Produce a safe, readable download filename ending with the right audio extension."""
+    clean_ext = "wav" if ext.lower().lstrip(".") == "wav" else "mp3"
     if name and name.strip():
         cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", name.strip())
         cleaned = re.sub(r"\s+", "-", cleaned).strip("-. ")
-        cleaned = re.sub(r"\.mp3$", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\.(mp3|wav)$", "", cleaned, flags=re.IGNORECASE)
         if cleaned:
-            return f"{cleaned[:60]}.mp3"
+            return f"{cleaned[:60]}.{clean_ext}"
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     label = "mixed" if lang == "mix" else ("tamil" if lang == "ta" else "english")
-    return f"sella-voice-ai-{label}-{timestamp}.mp3"
+    return f"sella-voice-ai-{label}-{timestamp}.{clean_ext}"
 
 
 def format_signed_percent(val: int) -> str:
@@ -547,7 +597,7 @@ def cleanup_old_audio(max_age_seconds: int = 3600, max_files: int = 100) -> None
     """Keep generated_audio folder tidy without breaking active sessions."""
     try:
         files = sorted(
-            AUDIO_DIR.glob("*.mp3"),
+            [p for p in AUDIO_DIR.iterdir() if p.suffix.lower() in (".mp3", ".wav")],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -557,6 +607,75 @@ def cleanup_old_audio(max_age_seconds: int = 3600, max_files: int = 100) -> None
                 path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def find_audio_file(audio_id: str) -> Optional[Path]:
+    for ext in ("mp3", "wav"):
+        candidate = AUDIO_DIR / f"{audio_id}.{ext}"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+async def synthesize_anand_clone(text: str, rate: int) -> Tuple[bytes, str, str]:
+    """
+    Synthesize Tamil, English, or mixed text in Anand's REAL cloned voice.
+    Checks ElevenLabs Multilingual v2 first, then IndicF5 GPU endpoint.
+    Never fakes Anand's voice with a different speaker.
+    """
+    api_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    voice_id = os.environ.get("ANAND_VOICE_ID", "").strip()
+    model_id = os.environ.get("ELEVENLABS_MODEL_ID", "eleven_multilingual_v2").strip()
+    indicf5_url = os.environ.get("ANAND_INDICF5_URL", "").strip().rstrip("/")
+
+    if api_key and voice_id:
+        speed = clamp(int(round(100 + rate)), 70, 120) / 100.0
+        payload = {
+            "text": text,
+            "model_id": model_id,
+            "voice_settings": {
+                "stability": 0.52,
+                "similarity_boost": 0.85,
+                "style": 0.30,
+                "use_speaker_boost": True,
+                "speed": speed,
+            },
+        }
+        headers = {
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        }
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"ElevenLabs returned HTTP {resp.status_code}: {resp.text[:220]}"
+                )
+            return resp.content, "mp3", f"Anand Clone (ElevenLabs {model_id})"
+
+    if indicf5_url:
+        endpoint = f"{indicf5_url}/synthesize"
+        async with httpx.AsyncClient(timeout=90) as client:
+            resp = await client.post(endpoint, json={"text": text})
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"IndicF5 server returned HTTP {resp.status_code}: {resp.text[:220]}"
+                )
+            ctype = resp.headers.get("content-type", "").lower()
+            ext = "mp3" if "mpeg" in ctype or "mp3" in ctype else "wav"
+            return resp.content, ext, "Anand Clone (IndicF5 GPU)"
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "Anand's real cloned voice backend is not connected yet. "
+            "See ANAND_VOICE_SETUP.md to connect either "
+            "(1) ElevenLabs (set ELEVENLABS_API_KEY + ANAND_VOICE_ID), or "
+            "(2) the free Google Colab IndicF5 notebook (set ANAND_INDICF5_URL)."
+        ),
+    )
 
 
 async def fetch_live_voices() -> List[Dict[str, Any]]:
@@ -703,14 +822,22 @@ def resolve_voice_pair(
 
 @app.get("/api/health")
 async def health_check():
-    return {"status": "ok", "service": "Sella Voice AI", "version": "1.2.0"}
+    return {
+        "status": "ok",
+        "service": "Sella Voice AI",
+        "version": "1.3.0",
+        "anand": get_anand_backend_status(),
+    }
 
 
 @app.get("/api/voices")
 async def get_voices():
-    voices = await fetch_live_voices()
+    base_voices = await fetch_live_voices()
+    anand_entry = build_anand_voice_entry()
+    voices = [anand_entry] + base_voices
     return {
         "voices": voices,
+        "anand": get_anand_backend_status(),
         "counts": {
             "total": len(voices),
             "mix": sum(1 for v in voices if v["language"] == "mix"),
@@ -730,6 +857,50 @@ async def synthesize(req: SynthesizeRequest):
         )
 
     detected_lang = detect_language(text)
+
+    # Real cloned "Anand" voice path (ElevenLabs Multilingual v2 or IndicF5 GPU)
+    if req.voice == CUSTOM_CLONE_VOICE_ID:
+        try:
+            audio_bytes, audio_ext, engine_used = await synthesize_anand_clone(text, req.rate)
+        except HTTPException:
+            raise
+        except Exception as clone_err:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Anand voice clone request failed: {clone_err}",
+            )
+
+        audio_id = uuid.uuid4().hex
+        out_path = AUDIO_DIR / f"{audio_id}.{audio_ext}"
+        out_path.write_bytes(audio_bytes)
+        cleanup_old_audio()
+
+        download_name = sanitize_filename(
+            req.filename or f"anand-voice-{time.strftime('%Y%m%d-%H%M%S')}",
+            detected_lang,
+            ext=audio_ext,
+        )
+        short_hash = hashlib.sha256(audio_bytes).hexdigest()[:8]
+
+        return {
+            "id": audio_id,
+            "audio_url": f"/api/audio/{audio_id}",
+            "download_url": f"/api/audio/{audio_id}?download=1&name={quote(download_name)}",
+            "filename": download_name,
+            "format": audio_ext,
+            "size_bytes": len(audio_bytes),
+            "voice": build_anand_voice_entry(),
+            "detected_language": detected_lang,
+            "effective_language": detected_lang,
+            "segments_count": 1,
+            "engine": engine_used,
+            "char_count": len(text),
+            "word_count": len(text.split()),
+            "checksum": short_hash,
+            "warning": None,
+            "created_at": int(time.time()),
+        }
+
     voices = await fetch_live_voices()
     valid_ids = {v["id"]: v for v in voices}
 
@@ -831,6 +1002,7 @@ async def synthesize(req: SynthesizeRequest):
         "audio_url": f"/api/audio/{audio_id}",
         "download_url": f"/api/audio/{audio_id}?download=1&name={quote(download_name)}",
         "filename": download_name,
+        "format": "mp3",
         "size_bytes": len(audio_bytes),
         "voice": voice_info,
         "detected_language": detected_lang,
@@ -854,19 +1026,22 @@ async def get_audio(
     if not re.fullmatch(r"[a-f0-9]{32}", audio_id):
         raise HTTPException(status_code=400, detail="Invalid audio ID.")
 
-    file_path = AUDIO_DIR / f"{audio_id}.mp3"
-    if not file_path.exists():
+    file_path = find_audio_file(audio_id)
+    if not file_path:
         raise HTTPException(status_code=404, detail="Audio file expired or not found.")
 
+    ext = file_path.suffix.lower().lstrip(".")
+    media_type = "audio/wav" if ext == "wav" else "audio/mpeg"
+
     if download:
-        safe_name = sanitize_filename(name, "ta")
+        safe_name = sanitize_filename(name, "ta", ext=ext)
         ascii_fallback = re.sub(r"[^\x20-\x7E]+", "-", safe_name).strip("-")
-        if not ascii_fallback or ascii_fallback == ".mp3":
-            ascii_fallback = "sella-voice-ai-audio.mp3"
+        if not ascii_fallback or ascii_fallback in (".mp3", ".wav"):
+            ascii_fallback = f"sella-voice-ai-audio.{ext}"
         encoded_name = quote(safe_name)
         return FileResponse(
             path=file_path,
-            media_type="audio/mpeg",
+            media_type=media_type,
             headers={
                 "Content-Disposition": (
                     f'attachment; filename="{ascii_fallback}"; '
@@ -877,7 +1052,7 @@ async def get_audio(
 
     return FileResponse(
         path=file_path,
-        media_type="audio/mpeg",
+        media_type=media_type,
         headers={"Cache-Control": "public, max-age=3600"},
     )
 
@@ -886,8 +1061,8 @@ async def get_audio(
 async def delete_audio(audio_id: str):
     if not re.fullmatch(r"[a-f0-9]{32}", audio_id):
         raise HTTPException(status_code=400, detail="Invalid audio ID.")
-    file_path = AUDIO_DIR / f"{audio_id}.mp3"
-    if file_path.exists():
+    file_path = find_audio_file(audio_id)
+    if file_path:
         file_path.unlink(missing_ok=True)
     return {"deleted": True, "id": audio_id}
 

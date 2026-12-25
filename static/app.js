@@ -226,8 +226,9 @@
       return;
     }
 
-    // Prioritize bilingual mixed profiles when text is mixed or Auto mode
+    // Prioritize Anand cloned voice and bilingual mixed profiles
     const sorted = [...filtered].sort((a, b) => {
+      if (a.cloned !== b.cloned) return a.cloned ? -1 : 1;
       const target = state.selectedLang === "auto" ? state.detectedLang : state.selectedLang;
       const score = (v) => {
         if (target === "mix") return v.language === "mix" ? 0 : v.region === "Multilingual" ? 1 : 2;
@@ -249,6 +250,11 @@
       const langBadge =
         voice.language === "mix" ? "MIX" : voice.language === "ta" ? "தமிழ்" : "EN";
       const boldBadge = voice.bold ? `<span class="bold-tag">BOLD</span>` : "";
+      const cloneBadge = voice.cloned
+        ? voice.clone_ready
+          ? `<span class="clone-tag live">CLONE LIVE</span>`
+          : `<span class="clone-tag setup">SETUP</span>`
+        : "";
       const isPreviewing = state.previewingId === voice.id;
 
       item.innerHTML = `
@@ -257,7 +263,7 @@
           <div class="voice-name-row">
             <span class="voice-name">${escapeHtml(voice.name)}</span>
             <span class="lang-tag ${voice.language}">${langBadge}</span>
-            ${boldBadge}
+            ${cloneBadge || boldBadge}
           </div>
           <div class="voice-sub">${escapeHtml(voice.region)} &bull; ${escapeHtml(voice.gender)} &bull; ${escapeHtml(voice.style || "Neural HD")}</div>
         </div>
@@ -319,8 +325,17 @@
           auto_mix: true,
         }),
       });
-      if (!res.ok) throw new Error("Preview failed");
       const data = await res.json();
+      if (!res.ok) {
+        if (voice.cloned && !voice.clone_ready) {
+          showToast("Anand needs ElevenLabs keys or IndicF5 URL — see ANAND_VOICE_SETUP.md", "info");
+        } else {
+          showToast(data.detail || "Could not preview this voice right now.", "error");
+        }
+        state.previewingId = null;
+        renderVoices();
+        return;
+      }
 
       const audio = new Audio(data.audio_url);
       state.previewAudio = audio;
@@ -496,11 +511,18 @@
         : "English";
     el.outVoiceBadge.textContent = `${clip.voice.name} • ${langLabel}`;
     el.outSizeBadge.textContent = formatBytes(clip.size_bytes);
-    el.outEngineBadge.textContent = clip.engine.includes("Mix")
+    el.outEngineBadge.textContent = clip.engine.includes("Anand Clone")
+      ? clip.engine.includes("ElevenLabs")
+        ? "Anand Clone • HD"
+        : "Anand Clone • GPU"
+      : clip.engine.includes("Mix")
       ? `Mix HD (${clip.segments_count} parts)`
       : clip.engine.includes("Neural")
       ? "Neural HD"
       : "Standard";
+
+    const dlText = clip.format === "wav" ? "Download WAV" : "Download MP3";
+    el.downloadMp3Btn.lastChild.textContent = ` ${dlText}`;
 
     if (clip.warning) {
       el.warningBanner.textContent = clip.warning;
